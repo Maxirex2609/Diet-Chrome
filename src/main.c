@@ -1254,7 +1254,7 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
     SelectObject(mem_dc, g_mono_bold);
     SetTextColor(mem_dc, COL_LN4);
     RECT tag1 = { pad_x, top_y, pad_x + 540, top_y + 20 };
-    DrawTextA(mem_dc, "DC-02 // LN4 x PURPLE SECTOR // ASYNC PURE C", -1, &tag1, DT_LEFT | DT_SINGLELINE);
+    DrawTextA(mem_dc, "PURELY HARDCODED IN LOW LEVEL C", -1, &tag1, DT_LEFT | DT_SINGLELINE);
 
     SelectObject(mem_dc, g_display_xl);
     SetTextColor(mem_dc, COL_CHALK);
@@ -1265,11 +1265,11 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
     SelectObject(mem_dc, g_mono_md);
     SetTextColor(mem_dc, COL_MUTED);
     RECT sub_rc = { pad_x, top_y + 228, pad_x + 560, top_y + 252 };
-    DrawTextA(mem_dc, "ALL THE WEB. NONE OF THE RAM ROBBERY.", -1, &sub_rc, DT_LEFT | DT_SINGLELINE);
+    DrawTextA(mem_dc, "BROWSERS ARE RAM HUNGRY , SO MAKING SURE THEY STARVE", -1, &sub_rc, DT_LEFT | DT_SINGLELINE);
 
     if (w >= 860) {
         int pw = 320;
-        int px = w - pad_x - pw;
+        int px = w - pad_x - pw;  
         int py = top_y + 26;
         RECT panel = { px, py, px + pw, py + 224 };
         draw_box(mem_dc, panel, COL_SURFACE, COL_GRID);
