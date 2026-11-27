@@ -24,10 +24,12 @@
 #define TIMER_AUTOSCROLL  2
 #define TIMER_VIDEO_UI    3
 #define TIMER_HOME_ANIM   4
+#define TIMER_LOAD_ANIM   5
+#define WM_LOAD_DONE      (WM_USER + 1)
 
 #define MAX_TABS          16
 #define MAX_HISTORY       12
-#define MAX_IMG_REFS      64
+#define MAX_IMG_REFS      12
 #define MAX_RAW_IMG_CACHE 24
 #define RAM_HIST_LEN      48
 #define MAX_HN_STORIES    35
@@ -40,10 +42,10 @@
 #define COL_GRID_FAINT    RGB(20,  20,  24)
 #define COL_CHALK         RGB(244, 244, 240)
 #define COL_MUTED         RGB(132, 132, 144)
-#define COL_PURPLE        RGB(168, 85,  247) // F1 Purple Sector
+#define COL_PURPLE        RGB(168, 85,  247)
 #define COL_PURPLE_HOT    RGB(196, 128, 255)
 #define COL_PURPLE_DIM    RGB(62,  32,  96)
-#define COL_LN4           RGB(210, 255, 0)   // Lando Norris Neon Lime-Yellow!
+#define COL_LN4           RGB(210, 255, 0)
 #define COL_LN4_DIM       RGB(62,  76,  12)
 #define COL_SCRUB_TRK     RGB(38,  38,  46)
 
@@ -70,6 +72,25 @@ typedef struct {
     double video_pos;
     double pending_seek;
 } Tab;
+
+typedef struct {
+    uint32_t job_id;
+    int      tab_idx;
+    bool     is_video;
+    int      max_height;
+    char     url[2048];
+} LoadJob;
+
+typedef struct {
+    uint32_t  job_id;
+    int       tab_idx;
+    bool      is_video;
+    bool      ok;
+    int       status_code;
+    char     *html;
+    size_t    html_len;
+    VideoMeta video;
+} LoadResult;
 
 typedef struct {
     char rank[8];
@@ -116,6 +137,12 @@ static int              g_tab_count   = 0;
 static int              g_active_tab  = 0;
 static char             g_hover_url[2048] = "";
 
+// Async loader state (UI thread never freezes!)
+static uint32_t         g_active_job_id = 0;
+static bool             g_is_loading    = false;
+static int              g_load_phase    = 0;
+static char             g_load_status[160] = "";
+
 static double           g_ram_hist[RAM_HIST_LEN];
 static int              g_ram_hist_count = 0;
 
@@ -153,7 +180,6 @@ static HFONT            g_hn_title_f  = NULL;
 static HFONT            g_hn_sub_f    = NULL;
 static HFONT            g_hn_bold_f   = NULL;
 
-// Custom UI hit rectangles
 static RECT             g_rc_back;
 static RECT             g_rc_home_btn;
 static RECT             g_rc_url_box;
@@ -170,7 +196,7 @@ static RECT             g_rc_vid_qual;
 static RECT             g_rc_vid_fs;
 static RECT             g_rc_home_box;
 static RECT             g_rc_home_go;
-static RECT             g_rc_short[4]; // 0=YouTube, 1=HN, 2=X, 3=Instagram
+static RECT             g_rc_short[4];
 
 static int              g_hover_ui         = 0;
 static bool             g_dragging_sb      = false;
@@ -242,10 +268,8 @@ static void draw_box(HDC dc, RECT r, COLORREF fill, COLORREF border) {
     HBRUSH ob  = (HBRUSH)SelectObject(dc, br);
     HPEN   op  = (HPEN)SelectObject(dc, pen);
     Rectangle(dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(br);
-    DeleteObject(pen);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pen);
 }
 
 static void draw_round_box(HDC dc, RECT r, int rad, COLORREF fill, COLORREF border) {
@@ -254,10 +278,8 @@ static void draw_round_box(HDC dc, RECT r, int rad, COLORREF fill, COLORREF bord
     HBRUSH ob  = (HBRUSH)SelectObject(dc, br);
     HPEN   op  = (HPEN)SelectObject(dc, pen);
     RoundRect(dc, r.left, r.top, r.right, r.bottom, rad, rad);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(br);
-    DeleteObject(pen);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pen);
 }
 
 static void draw_line(HDC dc, int x1, int y1, int x2, int y2, COLORREF col, int width) {
@@ -317,7 +339,56 @@ static bool is_hn_frontpage(const char *url) {
     return strstr(url, "news.ycombinator.com") != NULL && strstr(url, "item?id=") == NULL;
 }
 
-// Parse authentic Hacker News stories straight from our flat DOM tree
+// Background Worker Thread (runs network & yt-dlp off the UI thread!)
+static DWORD WINAPI loader_thread_proc(LPVOID param) {
+    LoadJob *job = (LoadJob *)param;
+    LoadResult *res = (LoadResult *)calloc(1, sizeof(LoadResult));
+    if (res) {
+        res->job_id   = job->job_id;
+        res->tab_idx  = job->tab_idx;
+        res->is_video = job->is_video;
+
+        if (job->is_video) {
+            res->video = video_resolve_url(job->url, job->max_height);
+            res->ok    = res->video.ok;
+        } else {
+            res->ok = http_get_malloc(job->url, &res->html, &res->html_len, &res->status_code);
+        }
+
+        if (!PostMessageA(g_hwnd, WM_LOAD_DONE, (WPARAM)job->job_id, (LPARAM)res)) {
+            free(res->html);
+            free(res);
+        }
+    }
+    free(job);
+    return 0;
+}
+
+static void start_async_load(HWND hwnd, int tab_idx, bool is_video, const char *url) {
+    LoadJob *job = (LoadJob *)calloc(1, sizeof(LoadJob));
+    if (!job) return;
+    job->job_id     = ++g_active_job_id;
+    job->tab_idx    = tab_idx;
+    job->is_video   = is_video;
+    job->max_height = QUALITIES[g_qual_idx];
+    str_copy(job->url, sizeof(job->url), url);
+
+    g_is_loading = true;
+    g_load_phase = 0;
+    snprintf(g_load_status, sizeof(g_load_status),
+             is_video ? "RESOLVING STREAM // %.110s" : "FETCHING // %.120s", url);
+
+    SetTimer(hwnd, TIMER_LOAD_ANIM, 16, NULL);
+    HANDLE th = CreateThread(NULL, 0, loader_thread_proc, job, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        free(job);
+        g_is_loading = false;
+        KillTimer(hwnd, TIMER_LOAD_ANIM);
+    }
+}
+
 static void parse_hn_stories(void) {
     g_hn_count = 0;
     int cur = -1;
@@ -329,7 +400,6 @@ static void parse_hn_stories(void) {
             size_t len = html_decode_text(n->text, txt, sizeof(txt));
             if (len == 0) continue;
 
-            // Detect story rank: "1.", "2.", ..., "30."
             if (len >= 2 && len <= 4 && txt[len - 1] == '.') {
                 bool all_digits = true;
                 for (size_t k = 0; k < len - 1; k++) {
@@ -348,7 +418,6 @@ static void parse_hn_stories(void) {
                 int32_t p = n->parent;
                 const DomNode *pn = (p >= 0) ? &g_dom.nodes[p] : NULL;
 
-                // Story headline link
                 if (st->title[0] == '\0' && pn && pn->type == NODE_ELEMENT && pn->tag == TAG_A && pn->href.len > 0) {
                     if (strncmp(pn->href.ptr, "vote?", 5) != 0) {
                         str_copy(st->title, sizeof(st->title), txt);
@@ -357,20 +426,16 @@ static void parse_hn_stories(void) {
                     }
                 }
 
-                // Site domain e.g. "github.com"
                 if (st->title[0] != '\0' && st->site[0] == '\0' && pn && pn->tag == TAG_A &&
                     pn->href.len > 5 && strncmp(pn->href.ptr, "from?", 5) == 0) {
                     snprintf(st->site, sizeof(st->site), "(%.90s)", txt);
                     continue;
                 }
 
-                // Points / author / time / comments subtext
                 if (st->title[0] != '\0') {
                     if (strstr(txt, "point") || strstr(txt, "ago") || strstr(txt, "comment") || strcmp(txt, "discuss") == 0) {
                         size_t slen = strlen(st->sub);
-                        if (slen > 0 && slen + 4 < sizeof(st->sub)) {
-                            strcat(st->sub, "  |  ");
-                        }
+                        if (slen > 0 && slen + 4 < sizeof(st->sub)) strcat(st->sub, "  |  ");
                         size_t rem = sizeof(st->sub) - strlen(st->sub) - 1;
                         strncat(st->sub, txt, rem);
                     }
@@ -722,8 +787,7 @@ static void layout_home_controls(HWND hwnd) {
     if (bar_w < 340) bar_w = 340;
     int btn_w = 148;
 
-    // Dead-center vertically inside the workspace (keeps clear of header on small windows)
-    int block_h = 52 + 22 + 56; // search bar + gap + 4 shortcut tiles
+    int block_h = 52 + 22 + 56;
     int bar_y   = TOP_BAR_H + ((h - TOP_BAR_H) - block_h) / 2 + 24;
     if (bar_y < TOP_BAR_H + 310) bar_y = TOP_BAR_H + 310;
 
@@ -735,7 +799,6 @@ static void layout_home_controls(HWND hwnd) {
                    (g_rc_home_box.right - g_rc_home_box.left) - 36, 22, TRUE);
     }
 
-    // 4 app-logo tiles spanning evenly across the full search bar width
     int sy  = bar_y + 74;
     int gap = 16;
     int sw  = (bar_w - gap * 3) / 4;
@@ -761,13 +824,12 @@ static void layout_video_surface(HWND hwnd) {
         if (vw < 360) vw = 360;
         vh = (vw * 9) / 16;
         int avail_h = h - TOP_BAR_H - 40;
-        int extra_h = VID_BEZEL_H + 74; // bezel + title/channel lines
+        int extra_h = VID_BEZEL_H + 74;
         if (vh + extra_h > avail_h && avail_h > 260) {
             vh = avail_h - extra_h;
             vw = (vh * 16) / 9;
         }
         vx = (w - vw) / 2;
-        // Vertically centered seamlessly in the workspace!
         int total_block = vh + extra_h;
         vy = TOP_BAR_H + ((h - TOP_BAR_H) - total_block) / 2;
         if (vy < TOP_BAR_H + 16) vy = TOP_BAR_H + 16;
@@ -811,7 +873,7 @@ static void relayout(HWND hwnd) {
     HDC hdc = GetDC(hwnd);
     g_dl = layout_build(
         &g_page_arena, &g_dom, w, TOP_BAR_H + 28,
-        true, // clean reader layout silently on by default
+        true,
         win32_measure_text, hdc,
         win32_resolve_image, NULL
     );
@@ -821,12 +883,90 @@ static void relayout(HWND hwnd) {
     compute_scrollbar_rects(hwnd);
 }
 
+static void handle_load_done(HWND hwnd, LoadResult *res) {
+    if (!res) return;
+
+    // Ignore stale results if user already switched tabs or navigated again!
+    if (res->job_id != g_active_job_id || res->tab_idx != g_active_tab) {
+        free(res->html);
+        free(res);
+        return;
+    }
+
+    g_is_loading = false;
+    KillTimer(hwnd, TIMER_LOAD_ANIM);
+
+    Tab *t = &g_tabs[g_active_tab];
+
+    if (res->is_video) {
+        if (res->ok) {
+            str_copy(t->title,         sizeof(t->title),         res->video.title);
+            str_copy(t->video_channel, sizeof(t->video_channel), res->video.channel);
+            str_copy(t->video_stream,  sizeof(t->video_stream),  res->video.stream_url);
+            t->video_error[0] = '\0';
+
+            layout_video_surface(hwnd);
+            ShowWindow(g_video_hwnd, SW_SHOW);
+            if (video_play(g_video_hwnd, t->video_stream)) {
+                video_set_rate(SPEEDS[g_speed_idx]);
+                t->pending_seek = t->video_pos;
+                SetTimer(hwnd, TIMER_VIDEO_UI, 200, NULL);
+            } else {
+                ShowWindow(g_video_hwnd, SW_HIDE);
+                str_copy(t->video_error, sizeof(t->video_error),
+                         "Windows Media Foundation failed to start playback.");
+            }
+        } else {
+            str_copy(t->title,       sizeof(t->title),       "VIDEO ERR");
+            str_copy(t->video_error, sizeof(t->video_error), res->video.error);
+            ShowWindow(g_video_hwnd, SW_HIDE);
+        }
+    } else {
+        free(t->cached_html);
+        t->cached_html     = NULL;
+        t->cached_html_len = 0;
+
+        if (res->ok && res->html && res->html_len > 0) {
+            // Take ownership of heap buffer for instant future tab switching!
+            t->cached_html     = res->html;
+            t->cached_html_len = res->html_len;
+            res->html          = NULL;
+
+            char *copy = (char *)arena_alloc(&g_page_arena, t->cached_html_len + 1, 1);
+            if (copy) {
+                memcpy(copy, t->cached_html, t->cached_html_len + 1);
+                g_resp.data        = copy;
+                g_resp.length      = t->cached_html_len;
+                g_resp.status_code = res->status_code;
+                g_resp.ok          = true;
+                g_dom = html_parse(&g_page_arena, g_resp.data, g_resp.length);
+                str_copy(t->title, sizeof(t->title), t->url);
+                extract_title(0, t->title, sizeof(t->title));
+            }
+            if (t->is_hn) parse_hn_stories();
+        } else {
+            str_copy(t->title, sizeof(t->title), "FAILED");
+        }
+
+        g_layout_mark = g_page_arena.offset;
+        relayout(hwnd);
+    }
+
+    free(res->html);
+    free(res);
+    update_title(hwnd);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
     Tab *t = &g_tabs[g_active_tab];
-    stop_autoscroll(hwnd);
-    video_stop();
+    g_active_job_id++; // Invalidate any previous in-flight background job
+    g_is_loading = false;
+    KillTimer(hwnd, TIMER_LOAD_ANIM);
     KillTimer(hwnd, TIMER_VIDEO_UI);
     KillTimer(hwnd, TIMER_HOME_ANIM);
+    stop_autoscroll(hwnd);
+    video_stop();
 
     if (g_fullscreen && !video_is_supported_url(t->url)) {
         toggle_fullscreen(hwnd);
@@ -847,7 +987,7 @@ static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
     arena_decommit(&g_page_arena);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 
-    // 1. Kinetic LN4 x Purple Sector Home Page
+    // 1. Kinetic Home Page
     if (is_home_url(t->url)) {
         t->is_home  = true;
         t->is_video = false;
@@ -867,53 +1007,33 @@ static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
     t->is_home = false;
     ShowWindow(g_home_edit, SW_HIDE);
 
-    // 2. Native Video Mode
+    // 2. Native Video Mode (Async resolution — UI never freezes!)
     if (video_is_supported_url(t->url)) {
         t->is_video = true;
         t->is_hn    = false;
-        if (force_network || t->video_stream[0] == '\0') {
-            str_copy(t->title, sizeof(t->title), "RESOLVING...");
-            t->video_error[0] = '\0';
-            ShowWindow(g_video_hwnd, SW_HIDE);
-            update_title(hwnd);
-            InvalidateRect(hwnd, NULL, FALSE);
-            UpdateWindow(hwnd);
-
-            VideoMeta vm = video_resolve_url(t->url, QUALITIES[g_qual_idx]);
-            if (vm.ok) {
-                str_copy(t->title,         sizeof(t->title),         vm.title);
-                str_copy(t->video_channel, sizeof(t->video_channel), vm.channel);
-                str_copy(t->video_stream,  sizeof(t->video_stream),  vm.stream_url);
-                t->video_error[0] = '\0';
-            } else {
-                str_copy(t->title,       sizeof(t->title),       "VIDEO ERR");
-                str_copy(t->video_error, sizeof(t->video_error), vm.error);
-                t->video_stream[0] = '\0';
-            }
-        }
-
-        layout_video_surface(hwnd);
-        if (t->video_stream[0] != '\0') {
+        if (!force_network && t->video_stream[0] != '\0') {
+            layout_video_surface(hwnd);
             ShowWindow(g_video_hwnd, SW_SHOW);
             if (video_play(g_video_hwnd, t->video_stream)) {
                 video_set_rate(SPEEDS[g_speed_idx]);
                 t->pending_seek = t->video_pos;
                 SetTimer(hwnd, TIMER_VIDEO_UI, 200, NULL);
-            } else {
-                ShowWindow(g_video_hwnd, SW_HIDE);
-                str_copy(t->video_error, sizeof(t->video_error),
-                         "Windows Media Foundation failed to start playback.");
             }
-        } else {
-            ShowWindow(g_video_hwnd, SW_HIDE);
+            update_title(hwnd);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return;
         }
 
+        str_copy(t->title, sizeof(t->title), "RESOLVING...");
+        t->video_error[0] = '\0';
+        ShowWindow(g_video_hwnd, SW_HIDE);
+        start_async_load(hwnd, g_active_tab, true, t->url);
         update_title(hwnd);
         InvalidateRect(hwnd, NULL, FALSE);
         return;
     }
 
-    // 3. Normal Web Page / Authentic Hacker News Mode
+    // 3. Normal Web Page / Hacker News Mode
     t->is_video = false;
     t->is_hn    = is_hn_frontpage(t->url);
     ShowWindow(g_video_hwnd, SW_HIDE);
@@ -926,39 +1046,20 @@ static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
             g_resp.length = t->cached_html_len;
             g_resp.ok     = true;
             g_dom = html_parse(&g_page_arena, g_resp.data, g_resp.length);
+            if (t->is_hn) parse_hn_stories();
         }
-    } else {
-        str_copy(t->title, sizeof(t->title), "LOADING...");
+        g_layout_mark = g_page_arena.offset;
+        t->scroll_y   = restore_scroll;
+        relayout(hwnd);
         update_title(hwnd);
         InvalidateRect(hwnd, NULL, FALSE);
-        UpdateWindow(hwnd);
-
-        g_resp = http_get(&g_page_arena, t->url);
-        free(t->cached_html);
-        t->cached_html     = NULL;
-        t->cached_html_len = 0;
-
-        if (g_resp.ok && g_resp.data) {
-            t->cached_html = (char *)malloc(g_resp.length + 1);
-            if (t->cached_html) {
-                memcpy(t->cached_html, g_resp.data, g_resp.length + 1);
-                t->cached_html_len = g_resp.length;
-            }
-            g_dom = html_parse(&g_page_arena, g_resp.data, g_resp.length);
-            str_copy(t->title, sizeof(t->title), t->url);
-            extract_title(0, t->title, sizeof(t->title));
-        } else {
-            str_copy(t->title, sizeof(t->title), "FAILED");
-        }
+        return;
     }
 
-    if (t->is_hn) {
-        parse_hn_stories();
-    }
-
-    g_layout_mark = g_page_arena.offset;
-    t->scroll_y   = restore_scroll;
-    relayout(hwnd);
+    // Async network fetch (UI stays 60 FPS responsive!)
+    str_copy(t->title, sizeof(t->title), "LOADING...");
+    t->scroll_y = 0;
+    start_async_load(hwnd, g_active_tab, false, t->url);
     update_title(hwnd);
     InvalidateRect(hwnd, NULL, FALSE);
 }
@@ -1030,7 +1131,6 @@ static void navigate_from_edit(HWND hwnd, HWND edit_ctrl) {
     }
 }
 
-// Intercept WM_CONTEXTMENU -> instant 1-click clipboard paste (kills ugly white Windows box!)
 static LRESULT CALLBACK url_edit_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_CONTEXTMENU) {
         SetFocus(hwnd);
@@ -1094,10 +1194,8 @@ static void layout_chrome_controls(HWND hwnd) {
     MoveWindow(g_url_edit, g_rc_url_box.left + 12, g_rc_url_box.top + 9, url_w - 24, 18, TRUE);
 }
 
-// Custom crisp vector app logos (YouTube, Hacker News, X, Instagram)
 static void draw_app_logo(HDC dc, int idx, int cx, int cy) {
     if (idx == 0) {
-        // YouTube: red rounded rectangle + crisp white play triangle
         RECT yt = { cx - 16, cy - 11, cx + 16, cy + 11 };
         draw_round_box(dc, yt, 6, RGB(230, 33, 23), RGB(230, 33, 23));
         POINT tri[3] = { { cx - 4, cy - 5 }, { cx - 4, cy + 5 }, { cx + 6, cy } };
@@ -1109,20 +1207,17 @@ static void draw_app_logo(HDC dc, int idx, int cx, int cy) {
         SelectObject(dc, ob); SelectObject(dc, op);
         DeleteObject(wb); DeleteObject(wp);
     } else if (idx == 1) {
-        // Hacker News: iconic YC #FF6600 square + bold white 'Y'
         RECT hn = { cx - 13, cy - 13, cx + 13, cy + 13 };
         draw_box(dc, hn, COL_HN_ORANGE, COL_HN_ORANGE);
         SelectObject(dc, g_hn_bold_f);
         SetTextColor(dc, RGB(255, 255, 255));
         DrawTextA(dc, "Y", 1, &hn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else if (idx == 2) {
-        // X (Twitter): stark geometric crossed strokes
         RECT xb = { cx - 13, cy - 13, cx + 13, cy + 13 };
         draw_box(dc, xb, RGB(0, 0, 0), COL_GRID);
         draw_line(dc, cx - 7, cy - 7, cx + 7, cy + 7, COL_CHALK, 3);
         draw_line(dc, cx + 7, cy - 7, cx - 7, cy + 7, COL_CHALK, 2);
     } else if (idx == 3) {
-        // Instagram: crisp magenta-violet rounded camera glyph
         RECT ig = { cx - 13, cy - 13, cx + 13, cy + 13 };
         draw_round_box(dc, ig, 8, RGB(214, 41, 118), RGB(245, 96, 64));
         HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
@@ -1142,7 +1237,6 @@ static void draw_app_logo(HDC dc, int idx, int cx, int cy) {
 static void paint_home_page(HDC mem_dc, int w, int h) {
     int pad_x = (w > 1100) ? 72 : 36;
 
-    // 1. 60 FPS Parallax Motorsport Telemetry Grid
     int ox = (int)(g_anim_mx * 18.0f);
     int oy = (int)(g_anim_my * 14.0f);
     for (int gx = (ox % 64) - 64; gx < w; gx += 64) {
@@ -1152,19 +1246,16 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
         if (gy >= TOP_BAR_H) draw_line(mem_dc, 0, gy, w, gy, COL_GRID_FAINT, 1);
     }
 
-    // Dual LN4 Neon Lime + F1 Purple Sector racing stripes in background
     int stripe_x = w - 250 + (int)(g_anim_mx * 36.0f);
     draw_line(mem_dc, stripe_x, TOP_BAR_H, stripe_x - 210, h, COL_PURPLE_DIM, 2);
     draw_line(mem_dc, stripe_x + 18, TOP_BAR_H, stripe_x - 192, h, COL_LN4_DIM, 2);
 
-    // 2. Top-Left Motorsport Header (LN4 Neon Lime shock!)
     int top_y = TOP_BAR_H + 28;
     SelectObject(mem_dc, g_mono_bold);
     SetTextColor(mem_dc, COL_LN4);
     RECT tag1 = { pad_x, top_y, pad_x + 540, top_y + 20 };
-    DrawTextA(mem_dc, "DC-01 // LN4 x PURPLE SECTOR // PURE C ENGINE", -1, &tag1, DT_LEFT | DT_SINGLELINE);
+    DrawTextA(mem_dc, "DC-02 // LN4 x PURPLE SECTOR // ASYNC PURE C", -1, &tag1, DT_LEFT | DT_SINGLELINE);
 
-    // 3. Monumental Asymmetric Editorial Display Mark
     SelectObject(mem_dc, g_display_xl);
     SetTextColor(mem_dc, COL_CHALK);
     TextOutA(mem_dc, pad_x - 4, top_y + 26, "DIET", 4);
@@ -1176,7 +1267,6 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
     RECT sub_rc = { pad_x, top_y + 228, pad_x + 560, top_y + 252 };
     DrawTextA(mem_dc, "ALL THE WEB. NONE OF THE RAM ROBBERY.", -1, &sub_rc, DT_LEFT | DT_SINGLELINE);
 
-    // 4. Right-Side Pit-Wall Telemetry Panel (LN4 Lime + Purple Sparkline)
     if (w >= 860) {
         int pw = 320;
         int px = w - pad_x - pw;
@@ -1184,15 +1274,13 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
         RECT panel = { px, py, px + pw, py + 224 };
         draw_box(mem_dc, panel, COL_SURFACE, COL_GRID);
 
-        // Dual split top racing bar (LN4 Lime left, Purple right)
         RECT bar_l = { px, py, px + pw / 2, py + 3 };
         RECT bar_r = { px + pw / 2, py, px + pw, py + 3 };
         HBRUSH bl = CreateSolidBrush(COL_LN4);
         HBRUSH br = CreateSolidBrush(COL_PURPLE);
         FillRect(mem_dc, &bar_l, bl);
         FillRect(mem_dc, &bar_r, br);
-        DeleteObject(bl);
-        DeleteObject(br);
+        DeleteObject(bl); DeleteObject(br);
 
         SelectObject(mem_dc, g_mono_sm);
         SetTextColor(mem_dc, COL_MUTED);
@@ -1234,7 +1322,6 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
         }
     }
 
-    // 5. Elevated Sharp Architectural Command Bar + LN4 Neon Lime LAUNCH Button
     SelectObject(mem_dc, g_mono_sm);
     SetTextColor(mem_dc, COL_MUTED);
     RECT hint = { g_rc_home_box.left, g_rc_home_box.top - 22, g_rc_home_go.right, g_rc_home_box.top - 4 };
@@ -1248,7 +1335,6 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
     SetTextColor(mem_dc, COL_CARBON);
     DrawTextA(mem_dc, "LAUNCH ->", -1, &g_rc_home_go, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // 6. 4 Vector-Logo Shortcut Tiles (YouTube, Hacker News, X, Instagram)
     const char *names[4] = { "YOUTUBE", "HACKER NEWS", "X VIDEO", "IG REELS" };
     for (int i = 0; i < 4; i++) {
         RECT r = g_rc_short[i];
@@ -1263,7 +1349,6 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
     }
 }
 
-// Authentic Hacker News Interface (YC #FF6600 Header + #F6F6EF Sheet + Upvote Triangles)
 static void paint_hn_page(HDC mem_dc, int w, int h) {
     int scroll_y = g_tabs[g_active_tab].scroll_y;
     int sheet_w  = (w > 1060) ? 960 : (w - 40);
@@ -1271,13 +1356,11 @@ static void paint_hn_page(HDC mem_dc, int w, int h) {
     int sx = (w - SCROLLBAR_W - sheet_w) / 2;
     if (sx < 12) sx = 12;
 
-    // Warm authentic HN parchment sheet
     RECT sheet = { sx, TOP_BAR_H + 10 - scroll_y, sx + sheet_w, g_hn_content_h - scroll_y };
     HBRUSH sbr = CreateSolidBrush(COL_HN_BG);
     FillRect(mem_dc, &sheet, sbr);
     DeleteObject(sbr);
 
-    // Iconic #FF6600 YC Orange Top Header Bar
     int hy = TOP_BAR_H + 10 - scroll_y;
     RECT hbar = { sx, hy, sx + sheet_w, hy + 30 };
     if (hbar.bottom >= TOP_BAR_H && hbar.top <= h) {
@@ -1300,7 +1383,6 @@ static void paint_hn_page(HDC mem_dc, int w, int h) {
         DrawTextA(mem_dc, "new  |  past  |  comments  |  ask  |  show  |  jobs  |  submit", -1, &hnav, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Stories list
     int y = TOP_BAR_H + 52;
     for (int i = 0; i < g_hn_count; i++) {
         HnStory *st = &g_hn_stories[i];
@@ -1310,13 +1392,11 @@ static void paint_hn_page(HDC mem_dc, int w, int h) {
         st->rc_comments = (RECT){ sx + 54, y + 22, sx + sheet_w - 18, y + 40 };
 
         if (sy + 48 >= TOP_BAR_H && sy <= h) {
-            // Rank number
             SelectObject(mem_dc, g_hn_title_f);
             SetTextColor(mem_dc, COL_HN_SUB);
             RECT rrc = { sx + 6, sy, sx + 34, sy + 22 };
             DrawTextA(mem_dc, st->rank, -1, &rrc, DT_RIGHT | DT_SINGLELINE);
 
-            // Classic gray upvote triangle
             POINT tri[3] = { { sx + 43, sy + 5 }, { sx + 38, sy + 13 }, { sx + 48, sy + 13 } };
             HBRUSH gb = CreateSolidBrush(COL_HN_SUB);
             HPEN   gp = CreatePen(PS_SOLID, 1, COL_HN_SUB);
@@ -1326,16 +1406,12 @@ static void paint_hn_page(HDC mem_dc, int w, int h) {
             SelectObject(mem_dc, ob); SelectObject(mem_dc, op);
             DeleteObject(gb); DeleteObject(gp);
 
-            // Story headline (UTF-8 crisp black Verdana)
             SetTextColor(mem_dc, COL_HN_INK);
             wchar_t wtitle[256];
             int wlen = MultiByteToWideChar(CP_UTF8, 0, st->title, -1, wtitle, 256);
             RECT trc = { sx + 54, sy, sx + sheet_w - 18, sy + 22 };
-            if (wlen > 0) {
-                DrawTextW(mem_dc, wtitle, -1, &trc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            }
+            if (wlen > 0) DrawTextW(mem_dc, wtitle, -1, &trc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-            // Subtext line (domain + points + author + comments)
             SelectObject(mem_dc, g_hn_sub_f);
             SetTextColor(mem_dc, COL_HN_SUB);
             char meta[320];
@@ -1449,7 +1525,36 @@ static void paint_window(HWND hwnd) {
     HFONT old_font = (HFONT)SelectObject(mem_dc, g_fonts[FONT_BODY]);
     Tab *active_t = &g_tabs[g_active_tab];
 
-    if (active_t->is_home) {
+    if (g_is_loading) {
+        // Sleek responsive motorsport loading HUD while background thread works!
+        int cx = w / 2;
+        int cy = TOP_BAR_H + (h - TOP_BAR_H) / 2;
+        RECT card = { cx - 260, cy - 42, cx + 260, cy + 42 };
+        draw_box(mem_dc, card, COL_SURFACE, COL_GRID);
+
+        SelectObject(mem_dc, g_mono_bold);
+        SetTextColor(mem_dc, COL_LN4);
+        RECT st_rc = { card.left + 18, card.top + 16, card.right - 18, card.top + 38 };
+        DrawTextA(mem_dc, g_load_status, -1, &st_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // Animated dual-color racing loader bar inside HUD
+        RECT trk = { card.left + 18, card.top + 52, card.right - 18, card.top + 58 };
+        HBRUSH tbr = CreateSolidBrush(COL_GRID);
+        FillRect(mem_dc, &trk, tbr);
+        DeleteObject(tbr);
+
+        int tw = trk.right - trk.left;
+        int seg = tw / 3;
+        int pos = (g_load_phase * 9) % (tw + seg) - seg;
+        int x1 = trk.left + (pos < 0 ? 0 : pos);
+        int x2 = trk.left + ((pos + seg > tw) ? tw : (pos + seg));
+        if (x2 > x1) {
+            RECT fill = { x1, trk.top, x2, trk.bottom };
+            HBRUSH fbr = CreateSolidBrush(COL_PURPLE);
+            FillRect(mem_dc, &fill, fbr);
+            DeleteObject(fbr);
+        }
+    } else if (active_t->is_home) {
         paint_home_page(mem_dc, w, h);
     } else if (active_t->is_video) {
         if (active_t->video_error[0] != '\0') {
@@ -1522,15 +1627,12 @@ static void paint_window(HWND hwnd) {
 
             wchar_t wbuf[2048];
             int wlen = MultiByteToWideChar(CP_UTF8, 0, it->text, it->text_len, wbuf, 2048);
-            if (wlen > 0) {
-                TextOutW(mem_dc, it->x, screen_y, wbuf, wlen);
-            }
+            if (wlen > 0) TextOutW(mem_dc, it->x, screen_y, wbuf, wlen);
         }
         DeleteDC(img_dc);
     }
 
-    // Right-Side Vertical Scrollbar + Auto-scroll Anchor (for web & HN pages)
-    if (!active_t->is_home && !active_t->is_video) {
+    if (!g_is_loading && !active_t->is_home && !active_t->is_video) {
         HBRUSH trk_br = CreateSolidBrush(COL_SURFACE);
         FillRect(mem_dc, &g_rc_sb_track, trk_br);
         DeleteObject(trk_br);
@@ -1552,7 +1654,6 @@ static void paint_window(HWND hwnd) {
         }
     }
 
-    // Top Chrome Bar (No Reader Button, LN4 Lime + Purple Sector)
     if (!g_fullscreen) {
         RECT tab_strip = { 0, 0, w, TAB_BAR_H };
         HBRUSH strip_br = CreateSolidBrush(COL_CARBON);
@@ -1604,6 +1705,16 @@ static void paint_window(HWND hwnd) {
         DeleteObject(addr_br);
         draw_line(mem_dc, 0, TOP_BAR_H - 1, w, TOP_BAR_H - 1, COL_GRID, 1);
 
+        // 60 FPS Neon Racing Progress Bar across the bottom of the Address Bar!
+        if (g_is_loading) {
+            int seg = w / 4;
+            int pos = (g_load_phase * 16) % (w + seg) - seg;
+            RECT bar = { (pos < 0 ? 0 : pos), TOP_BAR_H - 3, (pos + seg > w ? w : pos + seg), TOP_BAR_H };
+            HBRUSH lbr = CreateSolidBrush(COL_LN4);
+            FillRect(mem_dc, &bar, lbr);
+            DeleteObject(lbr);
+        }
+
         SelectObject(mem_dc, g_mono_bold);
 
         bool can_back = (active_t->history_count > 0);
@@ -1624,7 +1735,6 @@ static void paint_window(HWND hwnd) {
         SetTextColor(mem_dc, COL_CARBON);
         DrawTextA(mem_dc, "GO ->", 5, &g_rc_go, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-        // Live Telemetry Badge (LN4 Neon Lime pulse square)
         draw_box(mem_dc, g_rc_badge, COL_CARBON, COL_GRID);
         RECT dot = { g_rc_badge.left + 10, (g_rc_badge.top + g_rc_badge.bottom) / 2 - 3,
                      g_rc_badge.left + 16, (g_rc_badge.top + g_rc_badge.bottom) / 2 + 3 };
@@ -1675,6 +1785,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_ERASEBKGND:
             return 1;
 
+        case WM_LOAD_DONE:
+            handle_load_done(hwnd, (LoadResult *)lParam);
+            return 0;
+
         case WM_CTLCOLOREDIT: {
             HDC edit_dc = (HDC)wParam;
             SetTextColor(edit_dc, COL_CHALK);
@@ -1708,14 +1822,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
             Tab *t = &g_tabs[g_active_tab];
             int new_ui = 0;
-            if (t->is_video) {
+            if (!g_is_loading && t->is_video) {
                 if      (PtInRect(&g_rc_vid_scrub, pt)) new_ui = 16;
                 else if (PtInRect(&g_rc_vid_pause, pt)) new_ui = 6;
                 else if (PtInRect(&g_rc_vid_mute, pt))  new_ui = 7;
                 else if (PtInRect(&g_rc_vid_speed, pt)) new_ui = 8;
                 else if (PtInRect(&g_rc_vid_qual, pt))  new_ui = 9;
                 else if (PtInRect(&g_rc_vid_fs, pt))    new_ui = 10;
-            } else if (t->is_home) {
+            } else if (!g_is_loading && t->is_home) {
                 if (PtInRect(&g_rc_home_go, pt)) new_ui = 12;
                 else {
                     for (int i = 0; i < 4; i++) {
@@ -1727,7 +1841,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if      (PtInRect(&g_rc_back, pt))     new_ui = 1;
                 else if (PtInRect(&g_rc_home_btn, pt)) new_ui = 11;
                 else if (PtInRect(&g_rc_go, pt))       new_ui = 2;
-                else if (!t->is_video && !t->is_home && PtInRect(&g_rc_sb_thumb, pt)) new_ui = 4;
+                else if (!g_is_loading && !t->is_video && !t->is_home && PtInRect(&g_rc_sb_thumb, pt)) new_ui = 4;
                 else if (my < TAB_BAR_H && g_tab_count < MAX_TABS) {
                     RECT rc;
                     GetClientRect(hwnd, &rc);
@@ -1741,7 +1855,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             g_hover_ui = new_ui;
 
             char new_hover[2048] = "";
-            if (!t->is_video && !t->is_home && my > TOP_BAR_H && mx < g_rc_sb_track.left) {
+            if (!g_is_loading && !t->is_video && !t->is_home && my > TOP_BAR_H && mx < g_rc_sb_track.left) {
                 if (t->is_hn) {
                     const char *hurl = hn_hit_test(mx, my + t->scroll_y);
                     if (hurl) str_copy(new_hover, sizeof(new_hover), hurl);
@@ -1774,7 +1888,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (g_autoscroll) { stop_autoscroll(hwnd); return 0; }
             Tab *t = &g_tabs[g_active_tab];
 
-            if (t->is_video) {
+            if (!g_is_loading && t->is_video) {
                 if (PtInRect(&g_rc_vid_scrub, pt)) { g_scrubbing = true; SetCapture(hwnd); seek_from_mouse_x(mx); return 0; }
                 if (PtInRect(&g_rc_vid_pause, pt)) { video_toggle_pause(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
                 if (PtInRect(&g_rc_vid_mute, pt))  { video_toggle_mute();  InvalidateRect(hwnd, NULL, FALSE); return 0; }
@@ -1795,27 +1909,6 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
 
             if (g_fullscreen) return 0;
-
-            if (t->is_home) {
-                if (PtInRect(&g_rc_home_box, pt))   { SetFocus(g_home_edit); return 0; }
-                if (PtInRect(&g_rc_home_go, pt))    { navigate_from_edit(hwnd, g_home_edit); return 0; }
-                if (PtInRect(&g_rc_short[0], pt))   { navigate_to(hwnd, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", true); return 0; }
-                if (PtInRect(&g_rc_short[1], pt))   { navigate_to(hwnd, "https://news.ycombinator.com", true); return 0; }
-                if (PtInRect(&g_rc_short[2], pt))   { SetWindowTextA(g_home_edit, "https://x.com/"); SetFocus(g_home_edit); SendMessageA(g_home_edit, EM_SETSEL, 14, 14); return 0; }
-                if (PtInRect(&g_rc_short[3], pt))   { SetWindowTextA(g_home_edit, "https://www.instagram.com/reel/"); SetFocus(g_home_edit); SendMessageA(g_home_edit, EM_SETSEL, 31, 31); return 0; }
-            }
-
-            if (!t->is_video && !t->is_home && PtInRect(&g_rc_sb_track, pt) && !IsRectEmpty(&g_rc_sb_thumb)) {
-                if (PtInRect(&g_rc_sb_thumb, pt)) {
-                    g_dragging_sb = true;
-                    g_drag_offset = my - g_rc_sb_thumb.top;
-                    SetCapture(hwnd);
-                } else {
-                    int half_thumb = (g_rc_sb_thumb.bottom - g_rc_sb_thumb.top) / 2;
-                    scroll_from_thumb_y(hwnd, my - half_thumb);
-                }
-                return 0;
-            }
 
             if (my < TAB_BAR_H) {
                 RECT rc;
@@ -1848,7 +1941,31 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (PtInRect(&g_rc_go, pt))       { navigate_from_edit(hwnd, g_url_edit); return 0; }
             if (PtInRect(&g_rc_url_box, pt))  { SetFocus(g_url_edit); return 0; }
 
-            if (!t->is_video && !t->is_home && my > TOP_BAR_H && mx < g_rc_sb_track.left) {
+            if (g_is_loading) return 0;
+
+            if (t->is_home) {
+                if (PtInRect(&g_rc_home_box, pt)) { SetFocus(g_home_edit); return 0; }
+                if (PtInRect(&g_rc_home_go, pt))  { navigate_from_edit(hwnd, g_home_edit); return 0; }
+                if (PtInRect(&g_rc_short[0], pt)) { navigate_to(hwnd, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", true); return 0; }
+                if (PtInRect(&g_rc_short[1], pt)) { navigate_to(hwnd, "https://news.ycombinator.com", true); return 0; }
+                if (PtInRect(&g_rc_short[2], pt)) { SetWindowTextA(g_home_edit, "https://x.com/"); SetFocus(g_home_edit); SendMessageA(g_home_edit, EM_SETSEL, 14, 14); return 0; }
+                if (PtInRect(&g_rc_short[3], pt)) { SetWindowTextA(g_home_edit, "https://www.instagram.com/reel/"); SetFocus(g_home_edit); SendMessageA(g_home_edit, EM_SETSEL, 31, 31); return 0; }
+                return 0;
+            }
+
+            if (!t->is_video && PtInRect(&g_rc_sb_track, pt) && !IsRectEmpty(&g_rc_sb_thumb)) {
+                if (PtInRect(&g_rc_sb_thumb, pt)) {
+                    g_dragging_sb = true;
+                    g_drag_offset = my - g_rc_sb_thumb.top;
+                    SetCapture(hwnd);
+                } else {
+                    int half_thumb = (g_rc_sb_thumb.bottom - g_rc_sb_thumb.top) / 2;
+                    scroll_from_thumb_y(hwnd, my - half_thumb);
+                }
+                return 0;
+            }
+
+            if (!t->is_video && my > TOP_BAR_H && mx < g_rc_sb_track.left) {
                 if (t->is_hn) {
                     const char *hurl = hn_hit_test(mx, my + t->scroll_y);
                     if (hurl) { navigate_to(hwnd, hurl, true); return 0; }
@@ -1885,7 +2002,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             int my = (int)(short)HIWORD(lParam);
             if (g_autoscroll) { stop_autoscroll(hwnd); return 0; }
             Tab *t = &g_tabs[g_active_tab];
-            if (!t->is_video && !t->is_home && my > TOP_BAR_H && mx < g_rc_sb_track.left) {
+            if (!g_is_loading && !t->is_video && !t->is_home && my > TOP_BAR_H && mx < g_rc_sb_track.left) {
                 if (t->is_hn && g_tab_count < MAX_TABS) {
                     const char *hurl = hn_hit_test(mx, my + t->scroll_y);
                     if (hurl) { open_new_tab(hwnd, hurl, false); return 0; }
@@ -1911,7 +2028,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         case WM_MOUSEWHEEL: {
             Tab *t = &g_tabs[g_active_tab];
-            if (t->is_video || t->is_home) return 0;
+            if (g_is_loading || t->is_video || t->is_home) return 0;
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             t->scroll_y -= (delta * 3) / 4;
             clamp_scroll(hwnd);
@@ -1925,7 +2042,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if (g_autoscroll) { stop_autoscroll(hwnd);   return 0; }
             }
             Tab *t = &g_tabs[g_active_tab];
-            if (t->is_video) {
+            if (!g_is_loading && t->is_video) {
                 if (wParam == VK_SPACE || wParam == 'K') { video_toggle_pause(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
                 if (wParam == 'M') { video_toggle_mute(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
                 if (wParam == 'F') { toggle_fullscreen(hwnd); return 0; }
@@ -1940,7 +2057,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 SendMessageA(g_url_edit, EM_SETSEL, 0, -1);
                 return 0;
             }
-            if (!t->is_video && !t->is_home) {
+            if (!g_is_loading && !t->is_video && !t->is_home) {
                 if (wParam == VK_DOWN)  { t->scroll_y += 70;  clamp_scroll(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0; }
                 if (wParam == VK_UP)    { t->scroll_y -= 70;  clamp_scroll(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0; }
                 if (wParam == VK_NEXT)  { t->scroll_y += 500; clamp_scroll(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0; }
@@ -1957,6 +2074,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (wParam == TIMER_RAM) {
                 record_ram_sample();
                 update_title(hwnd);
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else if (wParam == TIMER_LOAD_ANIM && g_is_loading) {
+                g_load_phase++;
                 InvalidateRect(hwnd, NULL, FALSE);
             } else if (wParam == TIMER_HOME_ANIM && g_tabs[g_active_tab].is_home) {
                 RECT rc;
@@ -2012,6 +2132,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Failed to initialize page Arena.\n");
         return 1;
     }
+    net_init();
     if (!image_system_init()) {
         fprintf(stderr, "Warning: WIC image decoder failed to initialize.\n");
     }
@@ -2081,6 +2202,7 @@ int main(int argc, char **argv) {
     }
 
     image_system_shutdown();
+    net_shutdown();
     arena_destroy(&g_page_arena);
     return 0;
 }

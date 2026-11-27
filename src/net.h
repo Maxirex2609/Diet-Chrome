@@ -12,6 +12,9 @@ typedef struct {
     bool   ok;
 } HttpResponse;
 
+void         net_init(void);
+void         net_shutdown(void);
 HttpResponse http_get(Arena *arena, const char *url);
+bool         http_get_malloc(const char *url, char **out_data, size_t *out_len, int *out_status);
 
 #endif
