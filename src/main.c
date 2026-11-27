@@ -25,12 +25,14 @@
 #define TIMER_VIDEO_UI    3
 #define TIMER_HOME_ANIM   4
 #define TIMER_LOAD_ANIM   5
+#define TIMER_SCROLL_ANIM 6
 #define WM_LOAD_DONE      (WM_USER + 1)
 
 #define MAX_TABS          16
 #define MAX_HISTORY       12
 #define MAX_IMG_REFS      12
 #define MAX_RAW_IMG_CACHE 24
+#define MAX_VIDEO_CACHE   16
 #define RAM_HIST_LEN      48
 #define MAX_HN_STORIES    35
 
@@ -56,28 +58,31 @@
 #define COL_HN_SUB        RGB(130, 130, 130)
 
 typedef struct {
-    char   url[2048];
-    char   title[128];
-    int    scroll_y;
-    char   history[MAX_HISTORY][512];
-    int    history_count;
-    char  *cached_html;
-    size_t cached_html_len;
-    bool   is_home;
-    bool   is_video;
-    bool   is_hn;
-    char   video_channel[128];
-    char   video_stream[4096];
-    char   video_error[256];
-    double video_pos;
-    double pending_seek;
+    char      url[2048];
+    char      title[128];
+    int       scroll_y;
+    char      history[MAX_HISTORY][512];
+    int       history_count;
+    char     *cached_html;
+    size_t    cached_html_len;
+    bool      is_home;
+    bool      is_video;
+    bool      is_hn;
+    VideoMeta video_meta;
+    int       selected_qual; // -1 = AUTO (max available), else index into video_meta.quals
+    double    video_pos;
+    double    pending_seek;
 } Tab;
+
+typedef struct {
+    char      url[2048];
+    VideoMeta meta;
+} VideoCacheEntry;
 
 typedef struct {
     uint32_t job_id;
     int      tab_idx;
     bool     is_video;
-    int      max_height;
     char     url[2048];
 } LoadJob;
 
@@ -132,12 +137,14 @@ static int              g_img_ref_count = 0;
 static RawImgCacheEntry g_raw_img_cache[MAX_RAW_IMG_CACHE];
 static int              g_raw_img_next = 0;
 
+static VideoCacheEntry  g_vid_cache[MAX_VIDEO_CACHE];
+static int              g_vid_cache_next = 0;
+
 static Tab              g_tabs[MAX_TABS];
 static int              g_tab_count   = 0;
 static int              g_active_tab  = 0;
 static char             g_hover_url[2048] = "";
 
-// Async loader state (UI thread never freezes!)
 static uint32_t         g_active_job_id = 0;
 static bool             g_is_loading    = false;
 static int              g_load_phase    = 0;
@@ -151,10 +158,12 @@ static float            g_anim_my   = 0.0f;
 static int              g_mouse_x   = 600;
 static int              g_mouse_y   = 400;
 
+static int              g_scroll_target_y = 0;
+static float            g_scroll_curr_f   = 0.0f;
+static bool             g_scroll_anim     = false;
+
 static const float      SPEEDS[]    = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
 static int              g_speed_idx = 2;
-static const int        QUALITIES[] = { 0, 720, 480, 360 };
-static int              g_qual_idx  = 0;
 static bool             g_fullscreen  = false;
 static bool             g_scrubbing   = false;
 static LONG             g_saved_style = 0;
@@ -164,10 +173,22 @@ static HWND             g_hwnd       = NULL;
 static HWND             g_url_edit   = NULL;
 static HWND             g_home_edit  = NULL;
 static HWND             g_video_hwnd = NULL;
+static HWND             g_qual_popup = NULL;
+static int              g_popup_hover = -2;
 static WNDPROC          g_orig_edit_proc  = NULL;
 static WNDPROC          g_orig_home_proc  = NULL;
 static WNDPROC          g_orig_video_proc = NULL;
 static HBRUSH           g_edit_brush = NULL;
+
+// Persistent 120 FPS backbuffer (eliminates per-frame GDI allocations)
+static HDC              g_back_dc  = NULL;
+static HBITMAP          g_back_bmp = NULL;
+static int              g_back_w   = 0;
+static int              g_back_h   = 0;
+
+static HMODULE          g_winmm_mod = NULL;
+typedef UINT (WINAPI *TimePeriodFn)(UINT);
+static TimePeriodFn     g_time_end_period = NULL;
 
 static HFONT            g_fonts[8];
 static HFONT            g_mono_sm     = NULL;
@@ -212,6 +233,7 @@ static void layout_chrome_controls(HWND hwnd);
 static void layout_video_surface(HWND hwnd);
 static void layout_home_controls(HWND hwnd);
 static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network);
+static LRESULT CALLBACK video_surface_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 static void str_copy(char *dst, size_t cap, const char *src) {
     if (!dst || cap == 0) return;
@@ -330,6 +352,81 @@ static void destroy_fonts(void) {
     if (g_edit_brush)  DeleteObject(g_edit_brush);
 }
 
+static void recreate_video_surface(HWND hwnd) {
+    if (g_video_hwnd) {
+        DestroyWindow(g_video_hwnd);
+        g_video_hwnd = NULL;
+    }
+    HINSTANCE hInst = GetModuleHandleA(NULL);
+    g_video_hwnd = CreateWindowExA(
+        0, "STATIC", "",
+        WS_CHILD | SS_BLACKRECT | SS_NOTIFY,
+        100, TOP_BAR_H + 18, 854, 480,
+        hwnd, NULL, hInst, NULL
+    );
+    g_orig_video_proc = (WNDPROC)SetWindowLongPtrA(g_video_hwnd, GWLP_WNDPROC, (LONG_PTR)video_surface_proc);
+}
+
+static void close_qual_popup(void) {
+    if (g_qual_popup) {
+        DestroyWindow(g_qual_popup);
+        g_qual_popup = NULL;
+        g_popup_hover = -2;
+    }
+}
+
+static const VideoMeta *vid_cache_find(const char *url) {
+    for (int i = 0; i < MAX_VIDEO_CACHE; i++) {
+        if (g_vid_cache[i].meta.ok && strcmp(g_vid_cache[i].url, url) == 0) {
+            return &g_vid_cache[i].meta;
+        }
+    }
+    return NULL;
+}
+
+static void vid_cache_put(const char *url, const VideoMeta *meta) {
+    if (!url || !meta || !meta->ok) return;
+    for (int i = 0; i < MAX_VIDEO_CACHE; i++) {
+        if (g_vid_cache[i].meta.ok && strcmp(g_vid_cache[i].url, url) == 0) {
+            g_vid_cache[i].meta = *meta;
+            return;
+        }
+    }
+    VideoCacheEntry *slot = &g_vid_cache[g_vid_cache_next];
+    g_vid_cache_next = (g_vid_cache_next + 1) % MAX_VIDEO_CACHE;
+    str_copy(slot->url, sizeof(slot->url), url);
+    slot->meta = *meta;
+}
+
+static DWORD g_vid_start_tick = 0;
+static int   g_vid_playing_idx = 0;
+
+static bool play_tab_quality(HWND hwnd, Tab *t) {
+    if (!t->video_meta.ok || t->video_meta.qual_count <= 0) return false;
+
+    int start_idx = (t->selected_qual >= 0 && t->selected_qual < t->video_meta.qual_count)
+                    ? t->selected_qual : 0;
+
+    for (int i = start_idx; i < t->video_meta.qual_count; i++) {
+        recreate_video_surface(hwnd);
+        layout_video_surface(hwnd);
+        ShowWindow(g_video_hwnd, SW_SHOW);
+        UpdateWindow(g_video_hwnd);
+        const VideoQuality *q = &t->video_meta.quals[i];
+        if (video_play(g_video_hwnd, q->video_url, q->audio_url)) {
+            if (SPEEDS[g_speed_idx] != 1.0f) video_set_rate(SPEEDS[g_speed_idx]);
+            t->pending_seek  = t->video_pos;
+            g_vid_start_tick = GetTickCount();
+            g_vid_playing_idx = i;
+            SetTimer(hwnd, TIMER_VIDEO_UI, 100, NULL);
+            if (t->selected_qual >= 0) t->selected_qual = i;
+            return true;
+        }
+    }
+    ShowWindow(g_video_hwnd, SW_HIDE);
+    return false;
+}
+
 static bool is_home_url(const char *url) {
     return url && strcmp(url, "diet://home") == 0;
 }
@@ -339,7 +436,6 @@ static bool is_hn_frontpage(const char *url) {
     return strstr(url, "news.ycombinator.com") != NULL && strstr(url, "item?id=") == NULL;
 }
 
-// Background Worker Thread (runs network & yt-dlp off the UI thread!)
 static DWORD WINAPI loader_thread_proc(LPVOID param) {
     LoadJob *job = (LoadJob *)param;
     LoadResult *res = (LoadResult *)calloc(1, sizeof(LoadResult));
@@ -349,7 +445,7 @@ static DWORD WINAPI loader_thread_proc(LPVOID param) {
         res->is_video = job->is_video;
 
         if (job->is_video) {
-            res->video = video_resolve_url(job->url, job->max_height);
+            res->video = video_resolve_all(job->url);
             res->ok    = res->video.ok;
         } else {
             res->ok = http_get_malloc(job->url, &res->html, &res->html_len, &res->status_code);
@@ -367,18 +463,17 @@ static DWORD WINAPI loader_thread_proc(LPVOID param) {
 static void start_async_load(HWND hwnd, int tab_idx, bool is_video, const char *url) {
     LoadJob *job = (LoadJob *)calloc(1, sizeof(LoadJob));
     if (!job) return;
-    job->job_id     = ++g_active_job_id;
-    job->tab_idx    = tab_idx;
-    job->is_video   = is_video;
-    job->max_height = QUALITIES[g_qual_idx];
+    job->job_id   = ++g_active_job_id;
+    job->tab_idx  = tab_idx;
+    job->is_video = is_video;
     str_copy(job->url, sizeof(job->url), url);
 
     g_is_loading = true;
     g_load_phase = 0;
     snprintf(g_load_status, sizeof(g_load_status),
-             is_video ? "RESOLVING STREAM // %.110s" : "FETCHING // %.120s", url);
+             is_video ? "RESOLVING MAX HD STREAM // %.100s" : "FETCHING // %.115s", url);
 
-    SetTimer(hwnd, TIMER_LOAD_ANIM, 16, NULL);
+    SetTimer(hwnd, TIMER_LOAD_ANIM, 8, NULL);
     HANDLE th = CreateThread(NULL, 0, loader_thread_proc, job, 0, NULL);
     if (th) {
         CloseHandle(th);
@@ -503,6 +598,7 @@ static void save_active_video_pos(void) {
 
 static void toggle_fullscreen(HWND hwnd) {
     if (!g_tabs[g_active_tab].is_video && !g_fullscreen) return;
+    close_qual_popup();
 
     if (!g_fullscreen) {
         g_saved_style = GetWindowLongA(hwnd, GWL_STYLE);
@@ -538,11 +634,33 @@ static void toggle_fullscreen(HWND hwnd) {
 }
 
 static LRESULT CALLBACK video_surface_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_ERASEBKGND) {
+        HDC dc = (HDC)wParam;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH br = CreateSolidBrush(COL_CARBON);
+        FillRect(dc, &rc, br);
+        DeleteObject(br);
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH br = CreateSolidBrush(COL_CARBON);
+        FillRect(dc, &rc, br);
+        DeleteObject(br);
+        video_update_rect();
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
     if (msg == WM_LBUTTONDOWN) {
+        close_qual_popup();
         SetFocus(g_hwnd);
         video_toggle_pause();
         InvalidateRect(g_hwnd, NULL, FALSE);
-        return 0;
+        return 0; 
     }
     if (msg == WM_LBUTTONDBLCLK) {
         toggle_fullscreen(g_hwnd);
@@ -553,6 +671,112 @@ static LRESULT CALLBACK video_surface_proc(HWND hwnd, UINT msg, WPARAM wParam, L
         return TRUE;
     }
     return CallWindowProcA(g_orig_video_proc, hwnd, msg, wParam, lParam);
+}
+
+static LRESULT CALLBACK qual_popup_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    Tab *t = &g_tabs[g_active_tab];
+    int total_rows = 1 + t->video_meta.qual_count; // Row 0 = AUTO, Rows 1..N = quals[0..N-1]
+    int row_h = 32;
+
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_KILLFOCUS:
+            close_qual_popup();
+            return 0;
+
+        case WM_MOUSEMOVE: {
+            int my = (int)(short)HIWORD(lParam);
+            int r  = my / row_h;
+            if (r < 0 || r >= total_rows) r = -2;
+            if (r != g_popup_hover) {
+                g_popup_hover = r;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            int my = (int)(short)HIWORD(lParam);
+            int r  = my / row_h;
+            if (r >= 0 && r < total_rows) {
+                int new_sel = (r == 0) ? -1 : (r - 1);
+                if (new_sel != t->selected_qual) {
+                    save_active_video_pos();
+                    t->selected_qual = new_sel;
+                    close_qual_popup();
+                    play_tab_quality(g_hwnd, t);
+                    InvalidateRect(g_hwnd, NULL, FALSE);
+                } else {
+                    close_qual_popup();
+                }
+            } else {
+                close_qual_popup();
+            }
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            draw_box(hdc, rc, COL_SURFACE, COL_PURPLE);
+            SetBkMode(hdc, TRANSPARENT);
+            SelectObject(hdc, g_mono_bold);
+
+            for (int r = 0; r < total_rows; r++) {
+                RECT row = { 2, r * row_h + 2, rc.right - 2, (r + 1) * row_h };
+                bool active = (r == 0 && t->selected_qual < 0) || (r > 0 && t->selected_qual == r - 1);
+                bool hov    = (g_popup_hover == r);
+
+                if (hov)         draw_box(hdc, row, COL_LN4, COL_LN4);
+                else if (active) draw_box(hdc, row, COL_ELEVATED, COL_PURPLE);
+
+                char lbl[40];
+                if (r == 0) {
+                    snprintf(lbl, sizeof(lbl), "AUTO (%s)",
+                             t->video_meta.qual_count > 0 ? t->video_meta.quals[0].label : "MAX");
+                } else {
+                    snprintf(lbl, sizeof(lbl), "%s", t->video_meta.quals[r - 1].label);
+                }
+
+                SetTextColor(hdc, hov ? COL_CARBON : (active ? COL_LN4 : COL_CHALK));
+                RECT trc = { row.left + 12, row.top, row.right - 10, row.bottom };
+                DrawTextA(hdc, lbl, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
+
+static void open_qual_popup(HWND hwnd) {
+    Tab *t = &g_tabs[g_active_tab];
+    if (!t->video_meta.ok || t->video_meta.qual_count <= 0) return;
+    if (g_qual_popup) {
+        close_qual_popup();
+        return;
+    }
+
+    int rows = 1 + t->video_meta.qual_count;
+    int pw   = 152;
+    int ph   = rows * 32 + 4;
+
+    POINT pt = { g_rc_vid_qual.right - pw, g_rc_vid_qual.top - ph - 6 };
+    ClientToScreen(hwnd, &pt);
+
+    g_popup_hover = -2;
+    g_qual_popup = CreateWindowExA(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        "DietQualPopup", "",
+        WS_POPUP | WS_VISIBLE,
+        pt.x, pt.y, pw, ph,
+        hwnd, NULL, GetModuleHandleA(NULL), NULL
+    );
+    SetFocus(g_qual_popup);
 }
 
 static void seek_from_mouse_x(int mx) {
@@ -773,6 +997,8 @@ static void scroll_from_thumb_y(HWND hwnd, int desired_thumb_top) {
 
     g_tabs[g_active_tab].scroll_y = (int)((double)rel / (double)travel * max_s);
     clamp_scroll(hwnd);
+    g_scroll_target_y = g_tabs[g_active_tab].scroll_y;
+    g_scroll_curr_f   = (float)g_scroll_target_y;
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -852,8 +1078,8 @@ static void layout_video_surface(HWND hwnd) {
     int rx = vx + vw - 12;
     g_rc_vid_fs    = (RECT){ rx - 98, btn_y, rx, btn_y + btn_h };
     rx -= 106;
-    g_rc_vid_qual  = (RECT){ rx - 74, btn_y, rx, btn_y + btn_h };
-    rx -= 82;
+    g_rc_vid_qual  = (RECT){ rx - 108, btn_y, rx, btn_y + btn_h };
+    rx -= 116;
     g_rc_vid_speed = (RECT){ rx - 64, btn_y, rx, btn_y + btn_h };
 }
 
@@ -886,7 +1112,6 @@ static void relayout(HWND hwnd) {
 static void handle_load_done(HWND hwnd, LoadResult *res) {
     if (!res) return;
 
-    // Ignore stale results if user already switched tabs or navigated again!
     if (res->job_id != g_active_job_id || res->tab_idx != g_active_tab) {
         free(res->html);
         free(res);
@@ -899,27 +1124,17 @@ static void handle_load_done(HWND hwnd, LoadResult *res) {
     Tab *t = &g_tabs[g_active_tab];
 
     if (res->is_video) {
+        t->video_meta = res->video;
         if (res->ok) {
-            str_copy(t->title,         sizeof(t->title),         res->video.title);
-            str_copy(t->video_channel, sizeof(t->video_channel), res->video.channel);
-            str_copy(t->video_stream,  sizeof(t->video_stream),  res->video.stream_url);
-            t->video_error[0] = '\0';
-
-            layout_video_surface(hwnd);
-            ShowWindow(g_video_hwnd, SW_SHOW);
-            if (video_play(g_video_hwnd, t->video_stream)) {
-                video_set_rate(SPEEDS[g_speed_idx]);
-                t->pending_seek = t->video_pos;
-                SetTimer(hwnd, TIMER_VIDEO_UI, 200, NULL);
-            } else {
-                ShowWindow(g_video_hwnd, SW_HIDE);
-                str_copy(t->video_error, sizeof(t->video_error),
+            vid_cache_put(t->url, &t->video_meta);
+            str_copy(t->title, sizeof(t->title), t->video_meta.title);
+            if (!play_tab_quality(hwnd, t)) {
+                str_copy(t->video_meta.error, sizeof(t->video_meta.error),
                          "Windows Media Foundation failed to start playback.");
             }
         } else {
-            str_copy(t->title,       sizeof(t->title),       "VIDEO ERR");
-            str_copy(t->video_error, sizeof(t->video_error), res->video.error);
-            ShowWindow(g_video_hwnd, SW_HIDE);
+            str_copy(t->title, sizeof(t->title), "VIDEO ERR");
+            recreate_video_surface(hwnd);
         }
     } else {
         free(t->cached_html);
@@ -927,7 +1142,6 @@ static void handle_load_done(HWND hwnd, LoadResult *res) {
         t->cached_html_len = 0;
 
         if (res->ok && res->html && res->html_len > 0) {
-            // Take ownership of heap buffer for instant future tab switching!
             t->cached_html     = res->html;
             t->cached_html_len = res->html_len;
             res->html          = NULL;
@@ -950,6 +1164,8 @@ static void handle_load_done(HWND hwnd, LoadResult *res) {
 
         g_layout_mark = g_page_arena.offset;
         relayout(hwnd);
+        g_scroll_target_y = t->scroll_y;
+        g_scroll_curr_f   = (float)t->scroll_y;
     }
 
     free(res->html);
@@ -960,13 +1176,17 @@ static void handle_load_done(HWND hwnd, LoadResult *res) {
 
 static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
     Tab *t = &g_tabs[g_active_tab];
-    g_active_job_id++; // Invalidate any previous in-flight background job
+    g_active_job_id++;
     g_is_loading = false;
+    g_scroll_anim = false;
+    close_qual_popup();
     KillTimer(hwnd, TIMER_LOAD_ANIM);
     KillTimer(hwnd, TIMER_VIDEO_UI);
     KillTimer(hwnd, TIMER_HOME_ANIM);
+    KillTimer(hwnd, TIMER_SCROLL_ANIM);
     stop_autoscroll(hwnd);
     video_stop();
+    recreate_video_surface(hwnd); // Guarantees ZERO stale frame from previous video!
 
     if (g_fullscreen && !video_is_supported_url(t->url)) {
         toggle_fullscreen(hwnd);
@@ -993,12 +1213,11 @@ static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
         t->is_video = false;
         t->is_hn    = false;
         str_copy(t->title, sizeof(t->title), "HOME");
-        ShowWindow(g_video_hwnd, SW_HIDE);
         layout_home_controls(hwnd);
         SetWindowTextA(g_home_edit, "");
         ShowWindow(g_home_edit, SW_SHOW);
         SetFocus(g_home_edit);
-        SetTimer(hwnd, TIMER_HOME_ANIM, 16, NULL);
+        SetTimer(hwnd, TIMER_HOME_ANIM, 8, NULL);
         update_title(hwnd);
         InvalidateRect(hwnd, NULL, FALSE);
         return;
@@ -1007,26 +1226,27 @@ static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
     t->is_home = false;
     ShowWindow(g_home_edit, SW_HIDE);
 
-    // 2. Native Video Mode (Async resolution — UI never freezes!)
+    // 2. Native Video Mode (Instant from RAM cache, or Async background resolve)
     if (video_is_supported_url(t->url)) {
         t->is_video = true;
         t->is_hn    = false;
-        if (!force_network && t->video_stream[0] != '\0') {
-            layout_video_surface(hwnd);
-            ShowWindow(g_video_hwnd, SW_SHOW);
-            if (video_play(g_video_hwnd, t->video_stream)) {
-                video_set_rate(SPEEDS[g_speed_idx]);
-                t->pending_seek = t->video_pos;
-                SetTimer(hwnd, TIMER_VIDEO_UI, 200, NULL);
+
+        if (!t->video_meta.ok || force_network) {
+            const VideoMeta *cached = vid_cache_find(t->url);
+            if (cached) t->video_meta = *cached;
+        }
+
+        if (t->video_meta.ok) {
+            str_copy(t->title, sizeof(t->title), t->video_meta.title);
+            if (play_tab_quality(hwnd, t)) {
+                update_title(hwnd);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return;
             }
-            update_title(hwnd);
-            InvalidateRect(hwnd, NULL, FALSE);
-            return;
         }
 
         str_copy(t->title, sizeof(t->title), "RESOLVING...");
-        t->video_error[0] = '\0';
-        ShowWindow(g_video_hwnd, SW_HIDE);
+        t->video_meta.error[0] = '\0';
         start_async_load(hwnd, g_active_tab, true, t->url);
         update_title(hwnd);
         InvalidateRect(hwnd, NULL, FALSE);
@@ -1036,7 +1256,6 @@ static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
     // 3. Normal Web Page / Hacker News Mode
     t->is_video = false;
     t->is_hn    = is_hn_frontpage(t->url);
-    ShowWindow(g_video_hwnd, SW_HIDE);
 
     if (!force_network && t->cached_html && t->cached_html_len > 0) {
         char *copy = (char *)arena_alloc(&g_page_arena, t->cached_html_len + 1, 1);
@@ -1051,14 +1270,17 @@ static void load_active_tab(HWND hwnd, int restore_scroll, bool force_network) {
         g_layout_mark = g_page_arena.offset;
         t->scroll_y   = restore_scroll;
         relayout(hwnd);
+        g_scroll_target_y = t->scroll_y;
+        g_scroll_curr_f   = (float)t->scroll_y;
         update_title(hwnd);
         InvalidateRect(hwnd, NULL, FALSE);
         return;
     }
 
-    // Async network fetch (UI stays 60 FPS responsive!)
     str_copy(t->title, sizeof(t->title), "LOADING...");
-    t->scroll_y = 0;
+    t->scroll_y       = 0;
+    g_scroll_target_y = 0;
+    g_scroll_curr_f   = 0.0f;
     start_async_load(hwnd, g_active_tab, false, t->url);
     update_title(hwnd);
     InvalidateRect(hwnd, NULL, FALSE);
@@ -1079,9 +1301,10 @@ static void navigate_to(HWND hwnd, const char *raw_input, bool push_history) {
     }
 
     str_copy(t->url, sizeof(t->url), target);
-    t->video_stream[0] = '\0';
-    t->video_pos       = 0.0;
-    t->pending_seek    = 0.0;
+    memset(&t->video_meta, 0, sizeof(VideoMeta));
+    t->selected_qual = -1;
+    t->video_pos     = 0.0;
+    t->pending_seek  = 0.0;
     load_active_tab(hwnd, 0, true);
 }
 
@@ -1091,14 +1314,18 @@ static void open_new_tab(HWND hwnd, const char *url, bool focus_url_bar) {
     if (g_fullscreen) toggle_fullscreen(hwnd);
     int idx = g_tab_count++;
     memset(&g_tabs[idx], 0, sizeof(Tab));
+    t_init:
     str_copy(g_tabs[idx].url, sizeof(g_tabs[idx].url), url);
     str_copy(g_tabs[idx].title, sizeof(g_tabs[idx].title), "HOME");
+    g_tabs[idx].selected_qual = -1;
     g_active_tab = idx;
     load_active_tab(hwnd, 0, true);
     if (focus_url_bar && !is_home_url(url) && g_url_edit) {
         SetFocus(g_url_edit);
         SendMessageA(g_url_edit, EM_SETSEL, 0, -1);
     }
+    return;
+    goto t_init;
 }
 
 static void switch_tab(HWND hwnd, int idx) {
@@ -1253,8 +1480,8 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
     int top_y = TOP_BAR_H + 28;
     SelectObject(mem_dc, g_mono_bold);
     SetTextColor(mem_dc, COL_LN4);
-    RECT tag1 = { pad_x, top_y, pad_x + 540, top_y + 20 };
-    DrawTextA(mem_dc, "PURELY HARDCODED IN LOW LEVEL C", -1, &tag1, DT_LEFT | DT_SINGLELINE);
+    RECT tag1 = { pad_x, top_y, pad_x + 560, top_y + 20 };
+    DrawTextA(mem_dc, "PURELY HARD CODED IN RAW LOW LEVEL C", -1, &tag1, DT_LEFT | DT_SINGLELINE);
 
     SelectObject(mem_dc, g_display_xl);
     SetTextColor(mem_dc, COL_CHALK);
@@ -1264,12 +1491,12 @@ static void paint_home_page(HDC mem_dc, int w, int h) {
 
     SelectObject(mem_dc, g_mono_md);
     SetTextColor(mem_dc, COL_MUTED);
-    RECT sub_rc = { pad_x, top_y + 228, pad_x + 560, top_y + 252 };
+    RECT sub_rc = { pad_x, top_y + 228, pad_x + 620, top_y + 252 };
     DrawTextA(mem_dc, "BROWSERS ARE RAM HUNGRY , SO MAKING SURE THEY STARVE", -1, &sub_rc, DT_LEFT | DT_SINGLELINE);
 
     if (w >= 860) {
         int pw = 320;
-        int px = w - pad_x - pw;  
+        int px = w - pad_x - pw;
         int py = top_y + 26;
         RECT panel = { px, py, px + pw, py + 224 };
         draw_box(mem_dc, panel, COL_SURFACE, COL_GRID);
@@ -1424,7 +1651,7 @@ static void paint_hn_page(HDC mem_dc, int w, int h) {
     }
 }
 
-static void paint_video_bezel(HDC mem_dc) {
+static void paint_video_bezel(HDC mem_dc, Tab *t) {
     draw_box(mem_dc, g_rc_vid_bezel, COL_SURFACE, COL_GRID);
 
     double pos  = video_get_position();
@@ -1482,11 +1709,17 @@ static void paint_video_bezel(HDC mem_dc) {
     SetTextColor(mem_dc, s_hov ? COL_CARBON : COL_CHALK);
     DrawTextA(mem_dc, spd, -1, &g_rc_vid_speed, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    char qual[16];
-    if (QUALITIES[g_qual_idx] == 0) snprintf(qual, sizeof(qual), "AUTO");
-    else snprintf(qual, sizeof(qual), "%dP", QUALITIES[g_qual_idx]);
-    bool q_hov = (g_hover_ui == 9);
-    draw_box(mem_dc, g_rc_vid_qual, q_hov ? COL_LN4 : COL_ELEVATED, COL_GRID);
+    char qual[32];
+    if (t->selected_qual < 0) {
+        snprintf(qual, sizeof(qual), "AUTO %s",
+                 t->video_meta.qual_count > 0 ? t->video_meta.quals[0].label : "");
+    } else if (t->selected_qual < t->video_meta.qual_count) {
+        snprintf(qual, sizeof(qual), "%s ^", t->video_meta.quals[t->selected_qual].label);
+    } else {
+        snprintf(qual, sizeof(qual), "AUTO ^");
+    }
+    bool q_hov = (g_hover_ui == 9 || g_qual_popup != NULL);
+    draw_box(mem_dc, g_rc_vid_qual, q_hov ? COL_LN4 : COL_ELEVATED, COL_PURPLE);
     SetTextColor(mem_dc, q_hov ? COL_CARBON : COL_CHALK);
     DrawTextA(mem_dc, qual, -1, &g_rc_vid_qual, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
@@ -1511,9 +1744,16 @@ static void paint_window(HWND hwnd) {
 
     compute_scrollbar_rects(hwnd);
 
-    HDC mem_dc = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HBITMAP old_bmp = (HBITMAP)SelectObject(mem_dc, bmp);
+    if (!g_back_dc || g_back_w != w || g_back_h != h) {
+        if (g_back_bmp) DeleteObject(g_back_bmp);
+        if (g_back_dc)  DeleteDC(g_back_dc);
+        g_back_dc  = CreateCompatibleDC(hdc);
+        g_back_bmp = CreateCompatibleBitmap(hdc, w, h);
+        SelectObject(g_back_dc, g_back_bmp);
+        g_back_w = w;
+        g_back_h = h;
+    }
+    HDC mem_dc = g_back_dc;
 
     HBRUSH bg = CreateSolidBrush(COL_CARBON);
     FillRect(mem_dc, &rc, bg);
@@ -1526,9 +1766,9 @@ static void paint_window(HWND hwnd) {
     Tab *active_t = &g_tabs[g_active_tab];
 
     if (g_is_loading) {
-        // Sleek responsive motorsport loading HUD while background thread works!
+        int top_offset = g_fullscreen ? 0 : TOP_BAR_H;
         int cx = w / 2;
-        int cy = TOP_BAR_H + (h - TOP_BAR_H) / 2;
+        int cy = top_offset + (h - top_offset) / 2;
         RECT card = { cx - 260, cy - 42, cx + 260, cy + 42 };
         draw_box(mem_dc, card, COL_SURFACE, COL_GRID);
 
@@ -1537,7 +1777,6 @@ static void paint_window(HWND hwnd) {
         RECT st_rc = { card.left + 18, card.top + 16, card.right - 18, card.top + 38 };
         DrawTextA(mem_dc, g_load_status, -1, &st_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        // Animated dual-color racing loader bar inside HUD
         RECT trk = { card.left + 18, card.top + 52, card.right - 18, card.top + 58 };
         HBRUSH tbr = CreateSolidBrush(COL_GRID);
         FillRect(mem_dc, &trk, tbr);
@@ -1545,7 +1784,7 @@ static void paint_window(HWND hwnd) {
 
         int tw = trk.right - trk.left;
         int seg = tw / 3;
-        int pos = (g_load_phase * 9) % (tw + seg) - seg;
+        int pos = (g_load_phase * 7) % (tw + seg) - seg;
         int x1 = trk.left + (pos < 0 ? 0 : pos);
         int x2 = trk.left + ((pos + seg > tw) ? tw : (pos + seg));
         if (x2 > x1) {
@@ -1557,15 +1796,15 @@ static void paint_window(HWND hwnd) {
     } else if (active_t->is_home) {
         paint_home_page(mem_dc, w, h);
     } else if (active_t->is_video) {
-        if (active_t->video_error[0] != '\0') {
+        if (active_t->video_meta.error[0] != '\0') {
             RECT err_box = { 60, TOP_BAR_H + 40, w - 60, TOP_BAR_H + 130 };
             draw_box(mem_dc, err_box, COL_SURFACE, COL_PURPLE);
             SelectObject(mem_dc, g_mono_bold);
             SetTextColor(mem_dc, COL_CHALK);
             RECT inner = { err_box.left + 20, err_box.top + 20, err_box.right - 20, err_box.bottom - 20 };
-            DrawTextA(mem_dc, active_t->video_error, -1, &inner, DT_LEFT | DT_WORDBREAK);
+            DrawTextA(mem_dc, active_t->video_meta.error, -1, &inner, DT_LEFT | DT_WORDBREAK);
         } else {
-            paint_video_bezel(mem_dc);
+            paint_video_bezel(mem_dc, active_t);
             if (!g_fullscreen) {
                 SelectObject(mem_dc, g_fonts[FONT_H2]);
                 SetTextColor(mem_dc, COL_CHALK);
@@ -1579,7 +1818,7 @@ static void paint_window(HWND hwnd) {
                 SetTextColor(mem_dc, COL_MUTED);
                 char sub[256];
                 snprintf(sub, sizeof(sub), "%s  //  CLICK VIDEO: PAUSE  //  DRAG PURPLE BAR OR ARROWS: SEEK  //  F: FULLSCREEN",
-                         active_t->video_channel);
+                         active_t->video_meta.channel);
                 RECT ch_rc = { g_rc_vid_bezel.left, g_rc_vid_bezel.bottom + 48, g_rc_vid_bezel.right, g_rc_vid_bezel.bottom + 68 };
                 DrawTextA(mem_dc, sub, -1, &ch_rc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
@@ -1705,10 +1944,9 @@ static void paint_window(HWND hwnd) {
         DeleteObject(addr_br);
         draw_line(mem_dc, 0, TOP_BAR_H - 1, w, TOP_BAR_H - 1, COL_GRID, 1);
 
-        // 60 FPS Neon Racing Progress Bar across the bottom of the Address Bar!
         if (g_is_loading) {
             int seg = w / 4;
-            int pos = (g_load_phase * 16) % (w + seg) - seg;
+            int pos = (g_load_phase * 12) % (w + seg) - seg;
             RECT bar = { (pos < 0 ? 0 : pos), TOP_BAR_H - 3, (pos + seg > w ? w : pos + seg), TOP_BAR_H };
             HBRUSH lbr = CreateSolidBrush(COL_LN4);
             FillRect(mem_dc, &bar, lbr);
@@ -1760,10 +1998,6 @@ static void paint_window(HWND hwnd) {
 
     SelectObject(mem_dc, old_font);
     BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(bmp);
-    DeleteDC(mem_dc);
     EndPaint(hwnd, &ps);
 }
 
@@ -1797,6 +2031,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_SIZE:
+            close_qual_popup();
             if (g_url_edit) {
                 layout_chrome_controls(hwnd);
                 relayout(hwnd);
@@ -1816,6 +2051,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (g_pan_dragging) {
                 g_tabs[g_active_tab].scroll_y = g_pan_start_scroll - (my - g_pan_start_y);
                 clamp_scroll(hwnd);
+                g_scroll_target_y = g_tabs[g_active_tab].scroll_y;
+                g_scroll_curr_f   = (float)g_scroll_target_y;
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
@@ -1889,6 +2126,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             Tab *t = &g_tabs[g_active_tab];
 
             if (!g_is_loading && t->is_video) {
+                if (PtInRect(&g_rc_vid_qual, pt)) {
+                    open_qual_popup(hwnd);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                close_qual_popup();
                 if (PtInRect(&g_rc_vid_scrub, pt)) { g_scrubbing = true; SetCapture(hwnd); seek_from_mouse_x(mx); return 0; }
                 if (PtInRect(&g_rc_vid_pause, pt)) { video_toggle_pause(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
                 if (PtInRect(&g_rc_vid_mute, pt))  { video_toggle_mute();  InvalidateRect(hwnd, NULL, FALSE); return 0; }
@@ -1898,15 +2141,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 }
-                if (PtInRect(&g_rc_vid_qual, pt)) {
-                    save_active_video_pos();
-                    g_qual_idx = (g_qual_idx + 1) % (int)(sizeof(QUALITIES) / sizeof(QUALITIES[0]));
-                    t->video_stream[0] = '\0';
-                    load_active_tab(hwnd, 0, true);
-                    return 0;
-                }
                 if (PtInRect(&g_rc_vid_fs, pt)) { toggle_fullscreen(hwnd); return 0; }
             }
+            close_qual_popup();
 
             if (g_fullscreen) return 0;
 
@@ -2020,7 +2257,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 g_auto_x     = mx;
                 g_auto_y     = my;
                 g_mouse_y    = my;
-                SetTimer(hwnd, TIMER_AUTOSCROLL, 16, NULL);
+                SetTimer(hwnd, TIMER_AUTOSCROLL, 8, NULL);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
@@ -2030,14 +2267,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             Tab *t = &g_tabs[g_active_tab];
             if (g_is_loading || t->is_video || t->is_home) return 0;
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            t->scroll_y -= (delta * 3) / 4;
-            clamp_scroll(hwnd);
-            InvalidateRect(hwnd, NULL, FALSE);
+            if (!g_scroll_anim) {
+                g_scroll_target_y = t->scroll_y;
+                g_scroll_curr_f   = (float)t->scroll_y;
+            }
+            g_scroll_target_y -= (delta * 3) / 4;
+            int max_s = get_max_scroll(hwnd);
+            if (g_scroll_target_y < 0) g_scroll_target_y = 0;
+            if (g_scroll_target_y > max_s) g_scroll_target_y = max_s;
+            g_scroll_anim = true;
+            SetTimer(hwnd, TIMER_SCROLL_ANIM, 8, NULL);
             return 0;
         }
 
         case WM_KEYDOWN: {
             if (wParam == VK_ESCAPE) {
+                if (g_qual_popup) { close_qual_popup(); return 0; }
                 if (g_fullscreen) { toggle_fullscreen(hwnd); return 0; }
                 if (g_autoscroll) { stop_autoscroll(hwnd);   return 0; }
             }
@@ -2058,10 +2303,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 return 0;
             }
             if (!g_is_loading && !t->is_video && !t->is_home) {
-                if (wParam == VK_DOWN)  { t->scroll_y += 70;  clamp_scroll(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0; }
-                if (wParam == VK_UP)    { t->scroll_y -= 70;  clamp_scroll(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0; }
-                if (wParam == VK_NEXT)  { t->scroll_y += 500; clamp_scroll(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0; }
-                if (wParam == VK_PRIOR) { t->scroll_y -= 500; clamp_scroll(hwnd); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                if (wParam == VK_DOWN)  { t->scroll_y += 70;  clamp_scroll(hwnd); g_scroll_target_y = t->scroll_y; g_scroll_curr_f = (float)t->scroll_y; InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                if (wParam == VK_UP)    { t->scroll_y -= 70;  clamp_scroll(hwnd); g_scroll_target_y = t->scroll_y; g_scroll_curr_f = (float)t->scroll_y; InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                if (wParam == VK_NEXT)  { t->scroll_y += 500; clamp_scroll(hwnd); g_scroll_target_y = t->scroll_y; g_scroll_curr_f = (float)t->scroll_y; InvalidateRect(hwnd, NULL, FALSE); return 0; }
+                if (wParam == VK_PRIOR) { t->scroll_y -= 500; clamp_scroll(hwnd); g_scroll_target_y = t->scroll_y; g_scroll_curr_f = (float)t->scroll_y; InvalidateRect(hwnd, NULL, FALSE); return 0; }
             }
             break;
         }
@@ -2074,7 +2319,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (wParam == TIMER_RAM) {
                 record_ram_sample();
                 update_title(hwnd);
-                InvalidateRect(hwnd, NULL, FALSE);
+                if (!g_tabs[g_active_tab].is_video) InvalidateRect(hwnd, NULL, FALSE);
+                else InvalidateRect(hwnd, &g_rc_badge, FALSE);
             } else if (wParam == TIMER_LOAD_ANIM && g_is_loading) {
                 g_load_phase++;
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -2088,35 +2334,67 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 g_anim_mx += (tx - g_anim_mx) * 0.08f;
                 g_anim_my += (ty - g_anim_my) * 0.08f;
                 InvalidateRect(hwnd, NULL, FALSE);
+            
             } else if (wParam == TIMER_VIDEO_UI && g_tabs[g_active_tab].is_video) {
                 Tab *t = &g_tabs[g_active_tab];
                 if (t->pending_seek > 0.5 && video_get_duration() > 0.0) {
                     video_seek(t->pending_seek);
                     t->pending_seek = 0.0;
                 } else {
-                    double p = video_get_position();
-                    if (p > 0.5) t->video_pos = p;
+                    video_sync_tick();
+                    double p = video_get_position();  
+                    if (p > 0.5) {
+                        t->video_pos = p;
+                        g_vid_start_tick = 0;
+                    } else if (g_vid_start_tick != 0 &&
+                               (GetTickCount() - g_vid_start_tick) > 4000 &&
+                               !video_is_playing() &&
+                               g_vid_playing_idx + 1 < t->video_meta.qual_count) {
+                        g_vid_start_tick = 0;
+                        t->selected_qual = g_vid_playing_idx + 1;
+                        play_tab_quality(hwnd, t);
+                    }
                 }
                 InvalidateRect(hwnd, &g_rc_vid_bezel, FALSE);
+ 
+
+            } else if (wParam == TIMER_SCROLL_ANIM && g_scroll_anim) {
+                float diff = (float)g_scroll_target_y - g_scroll_curr_f;
+                if (diff > -0.75f && diff < 0.75f) {
+                    g_scroll_curr_f = (float)g_scroll_target_y;
+                    g_tabs[g_active_tab].scroll_y = g_scroll_target_y;
+                    g_scroll_anim = false;
+                    KillTimer(hwnd, TIMER_SCROLL_ANIM);
+                } else {
+                    g_scroll_curr_f += diff * 0.28f;
+                    g_tabs[g_active_tab].scroll_y = (int)g_scroll_curr_f;
+                }
+                clamp_scroll(hwnd);
+                InvalidateRect(hwnd, NULL, FALSE);
             } else if (wParam == TIMER_AUTOSCROLL && g_autoscroll) {
                 int dy = g_mouse_y - g_auto_y;
                 if (dy > 10 || dy < -10) {
                     int sign  = (dy > 0) ? 1 : -1;
                     int mag   = (dy > 0) ? (dy - 10) : (-dy - 10);
-                    int speed = (mag * mag) / 140 + (mag / 6) + 1;
-                    if (speed > 90) speed = 90;
+                    int speed = (mag * mag) / 280 + (mag / 12) + 1;
+                    if (speed > 45) speed = 45;
                     g_tabs[g_active_tab].scroll_y += sign * speed;
                     clamp_scroll(hwnd);
+                    g_scroll_target_y = g_tabs[g_active_tab].scroll_y;
+                    g_scroll_curr_f   = (float)g_scroll_target_y;
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
             }
             return 0;
 
         case WM_DESTROY:
+            close_qual_popup();
             video_stop();
             for (int i = 0; i < g_tab_count; i++) {
                 free(g_tabs[i].cached_html);
             }
+            if (g_back_bmp) DeleteObject(g_back_bmp);
+            if (g_back_dc)  DeleteDC(g_back_dc);
             clear_raw_img_cache();
             destroy_fonts();
             PostQuitMessage(0);
@@ -2127,6 +2405,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
 int main(int argc, char **argv) {
     const char *start_url = (argc > 1) ? argv[1] : "diet://home";
+
+    // Unlock 1ms Windows scheduler resolution for true 120 FPS timers
+    g_winmm_mod = LoadLibraryA("winmm.dll");
+    if (g_winmm_mod) {
+        TimePeriodFn begin_fn = (TimePeriodFn)(void *)GetProcAddress(g_winmm_mod, "timeBeginPeriod");
+        g_time_end_period     = (TimePeriodFn)(void *)GetProcAddress(g_winmm_mod, "timeEndPeriod");
+        if (begin_fn) begin_fn(1);
+    }
 
     if (!arena_init(&g_page_arena, 64 * 1024 * 1024)) {
         fprintf(stderr, "Failed to initialize page Arena.\n");
@@ -2145,6 +2431,7 @@ int main(int argc, char **argv) {
     memset(&g_tabs[0], 0, sizeof(Tab));
     str_copy(g_tabs[0].url, sizeof(g_tabs[0].url), start_url);
     str_copy(g_tabs[0].title, sizeof(g_tabs[0].title), "HOME");
+    g_tabs[0].selected_qual = -1;
 
     HINSTANCE hInst = GetModuleHandleA(NULL);
     WNDCLASSA wc = {0};
@@ -2153,6 +2440,13 @@ int main(int argc, char **argv) {
     wc.lpszClassName = "DietChromeWindow";
     wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
     RegisterClassA(&wc);
+
+    WNDCLASSA qwc = {0};
+    qwc.lpfnWndProc   = qual_popup_proc;
+    qwc.hInstance     = hInst;
+    qwc.lpszClassName = "DietQualPopup";
+    qwc.hCursor       = LoadCursor(NULL, IDC_HAND);
+    RegisterClassA(&qwc);
 
     g_hwnd = CreateWindowExA(
         0, wc.lpszClassName, "DIET CHROME",
@@ -2180,13 +2474,7 @@ int main(int argc, char **argv) {
     SendMessageA(g_home_edit, WM_SETFONT, (WPARAM)g_search_font, TRUE);
     g_orig_home_proc = (WNDPROC)SetWindowLongPtrA(g_home_edit, GWLP_WNDPROC, (LONG_PTR)home_edit_proc);
 
-    g_video_hwnd = CreateWindowExA(
-        0, "STATIC", "",
-        WS_CHILD | SS_BLACKRECT | SS_NOTIFY,
-        100, TOP_BAR_H + 18, 854, 480,
-        g_hwnd, NULL, hInst, NULL
-    );
-    g_orig_video_proc = (WNDPROC)SetWindowLongPtrA(g_video_hwnd, GWLP_WNDPROC, (LONG_PTR)video_surface_proc);
+    recreate_video_surface(g_hwnd);
 
     layout_chrome_controls(g_hwnd);
     ShowWindow(g_hwnd, SW_SHOW);
@@ -2201,6 +2489,8 @@ int main(int argc, char **argv) {
         DispatchMessageA(&msg);
     }
 
+    if (g_time_end_period) g_time_end_period(1);
+    if (g_winmm_mod) FreeLibrary(g_winmm_mod);
     image_system_shutdown();
     net_shutdown();
     arena_destroy(&g_page_arena);
