@@ -16,7 +16,7 @@
 #define ADDR_BAR_H        48
 #define TOP_BAR_H         (TAB_BAR_H + ADDR_BAR_H)
 #define MAX_TABS          16
-#define HIBERNATE_MS      15000
+#define HIBERNATE_MS      60000
 
 #define IDC_URL_EDIT      102
 #define TIMER_RAM         1

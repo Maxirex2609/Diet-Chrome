@@ -252,6 +252,7 @@ static HRESULT STDMETHODCALLTYPE new_window_invoke(
         char uri[2048];
         wide_to_utf8(wuri, uri, sizeof(uri));
         CoTaskMemFree(wuri);
+        if (strstr(uri, "accounts.google.com") || strstr(uri, "appleid.apple.com") || strstr(uri, "facebook.com/dialog") || strstr(uri, "/oauth") || strstr(uri, "/gsi/") || strstr(uri, "login.microsoftonline.com") || strstr(uri, "github.com/login")) { return S_OK; }
         ICoreWebView2NewWindowRequestedEventArgs_put_Handled(args, TRUE);
         if (g_cbs.on_new_window) {
             g_cbs.on_new_window(h->tab->user_data, uri);
@@ -385,11 +386,11 @@ static void ensure_env_started(void) {
     g_env_started = true;
 
     SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        L"--js-flags=\"--max-old-space-size=96 --optimize-for-size --memory-reducer\" "
+        L"--js-flags=\"--max-old-space-size=256 --optimize-for-size --memory-reducer\" "
         L"--enable-low-end-device-mode "
-        L"--renderer-process-limit=1 "
+        L"--renderer-process-limit=3 "
         L"--process-per-site "
-        L"--force-gpu-mem-available-mb=64 "
+        L"--force-gpu-mem-available-mb=128 "
         L"--disk-cache-size=8388608 "
         L"--media-cache-size=8388608 "
         L"--disable-gpu-shader-disk-cache "
